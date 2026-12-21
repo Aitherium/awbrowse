@@ -77,14 +77,21 @@ from __future__ import annotations
 
 import json
 import re
+import socket
 import urllib.error
+import urllib.parse
 import urllib.request
 import warnings
 from typing import Any, Optional
 
 from awbrowse.client import BrowseError, Observation, Page
 
-__all__ = ["ObscuraBackend", "DEFAULT_OBSCURA_URL"]
+__all__ = [
+    "ObscuraBackend",
+    "DEFAULT_OBSCURA_URL",
+    "is_obscura_reachable",
+    "normalize_storage_state",
+]
 
 #: The default loopback origin an awnix `obscura mcp --http --host 127.0.0.1
 #: --port 3000` user service listens on. Loopback because the MCP port drives a
@@ -118,6 +125,129 @@ _ELEM_RE = re.compile(
     r'^ref=(?P<ref>\S+)\s+(?P<kind>.+?)\s+"(?P<label>.*?)"'
     r'(?:\s+name="(?P<name>.*)")?\s*$'
 )
+
+_SAME_SITE_MAP = {
+    "none": "None",
+    "no_restriction": "None",
+    "lax": "Lax",
+    "strict": "Strict",
+    "unspecified": "Lax",
+}
+
+
+def is_obscura_reachable(base_url: str = DEFAULT_OBSCURA_URL, *,
+                         timeout: float = 0.35) -> bool:
+    """True when the local Obscura MCP TCP port accepts a connection.
+
+    Used by ``awbrowse``'s ``--engine auto`` default so an awnix box with
+    ``obscura-mcp.service`` running uses Obscura automatically without requiring
+    ``--engine obscura`` on every call. Never raises.
+    """
+    try:
+        parsed = urllib.parse.urlsplit(base_url)
+        host = parsed.hostname
+        if not host:
+            return False
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _domain_matches(candidate: str, target: str) -> bool:
+    cand = candidate.strip().lower().lstrip(".")
+    want = target.strip().lower().lstrip(".")
+    if not cand or not want:
+        return False
+    return cand == want or cand.endswith("." + want)
+
+
+def _normalize_kv_pairs(entries: Any) -> list[list[str]]:
+    """Convert Playwright ``[{name, value}]``, dict, or Obscura ``[[k, v]]``
+    storage entries into Obscura's measured 2-tuple wire format ``[[k, v]]``.
+    """
+    if isinstance(entries, dict):
+        return [[str(k), str(v)] for k, v in entries.items()]
+    if not isinstance(entries, list):
+        return []
+    pairs: list[list[str]] = []
+    for item in entries:
+        if isinstance(item, (list, tuple)) and len(item) == 2:
+            pairs.append([str(item[0]), str(item[1])])
+        elif isinstance(item, dict) and "name" in item:
+            pairs.append([str(item["name"]), str(item.get("value", ""))])
+    return pairs
+
+
+def normalize_storage_state(raw: Any, *,
+                            domain_filter: Optional[str] = None) -> dict[str, Any]:
+    """Normalize Chromium extension, Playwright, or Obscura session state into
+    Obscura v0.2.9's exact ``browser_set_storage_state`` wire shape:
+
+      - cookies: ``{name, value, domain, path, secure, http_only, same_site, expires}``
+      - origins: ``{origin, localStorage: [[k, v], ...], sessionStorage: [[k, v], ...]}``
+
+    Measured live against obscura-mcp 0.2.9: Playwright's ``{name, value}`` map
+    inside ``localStorage``/``sessionStorage`` is rejected with
+    ``invalid type: map, expected a tuple of size 2``.
+    """
+    if isinstance(raw, list):
+        raw_cookies, raw_origins = raw, []
+    elif isinstance(raw, dict):
+        # Accept either {cookies, origins} or an awconnect wrapper {state: {cookies, origins}}.
+        inner = raw.get("state") if isinstance(raw.get("state"), dict) and "cookies" not in raw else raw
+        raw_cookies = inner.get("cookies") if isinstance(inner.get("cookies"), list) else []
+        raw_origins = inner.get("origins") if isinstance(inner.get("origins"), list) else []
+    else:
+        raise ValueError("storage state must be a JSON object or cookie array")
+
+    cookies: list[dict[str, Any]] = []
+    for c in raw_cookies:
+        if not isinstance(c, dict):
+            continue
+        name = str(c.get("name") or "").strip()
+        domain = str(c.get("domain") or "").strip()
+        if not name or not domain:
+            continue
+        if domain_filter and not _domain_matches(domain, domain_filter):
+            continue
+        raw_exp = c.get("expires") if "expires" in c else c.get("expirationDate")
+        expires: Optional[int] = None
+        if isinstance(raw_exp, (int, float)) and raw_exp > 0:
+            expires = int(raw_exp)
+        raw_ss = str(c.get("same_site") or c.get("sameSite") or "Lax").strip().lower()
+        same_site = _SAME_SITE_MAP.get(raw_ss, "Lax")
+        http_only = bool(c["http_only"] if "http_only" in c else c.get("httpOnly", False))
+        cookies.append({
+            "name": name,
+            "value": str(c.get("value") or ""),
+            "domain": domain,
+            "path": str(c.get("path") or "/"),
+            "secure": bool(c.get("secure", False)),
+            "http_only": http_only,
+            "same_site": same_site,
+            "expires": expires,
+        })
+
+    origins: list[dict[str, Any]] = []
+    for o in raw_origins:
+        if not isinstance(o, dict):
+            continue
+        origin = str(o.get("origin") or "").strip()
+        if not origin:
+            continue
+        if domain_filter:
+            host = urllib.parse.urlsplit(origin).hostname or ""
+            if not _domain_matches(host, domain_filter):
+                continue
+        origins.append({
+            "origin": origin,
+            "localStorage": _normalize_kv_pairs(o.get("localStorage")),
+            "sessionStorage": _normalize_kv_pairs(o.get("sessionStorage")),
+        })
+
+    return {"cookies": cookies, "origins": origins}
 
 
 class ObscuraBackend:
@@ -426,6 +556,69 @@ class ObscuraBackend:
         """Navigate and return the page as Markdown (headings, lists, links)."""
         self._navigate(url, wait_until)
         return self._call_text("browser_markdown", {"max_chars": max_chars})
+
+    def export_storage_state(self) -> dict[str, Any]:
+        """Export Obscura's current session state (cookies + web storage)."""
+        raw = self._call_text("browser_storage_state", {})
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise BrowseError(f"obscura browser_storage_state returned non-JSON: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise BrowseError("obscura browser_storage_state did not return a JSON object")
+        return parsed
+
+    def set_storage_state(self, state: Any, *,
+                          domain_filter: Optional[str] = None) -> dict[str, Any]:
+        """Import Chromium/Playwright/Obscura session state into Obscura.
+
+        Normalizes Chromium extension exports (``expirationDate``, ``httpOnly``,
+        ``sameSite``) and Playwright ``{name, value}`` web storage maps into
+        Obscura's exact wire schema before calling ``browser_set_storage_state``.
+        """
+        normalized = normalize_storage_state(state, domain_filter=domain_filter)
+        message = self._call_text("browser_set_storage_state", {"state": normalized})
+        return {
+            "ok": True,
+            "cookies_imported": len(normalized["cookies"]),
+            "origins_imported": len(normalized["origins"]),
+            "message": message,
+        }
+
+    def get_cookies(self) -> list[dict[str, Any]]:
+        """Return cookies currently in Obscura's cookie jar."""
+        text = self._call_text("browser_get_cookies", {}).strip()
+        if not text or text == "No cookies.":
+            return []
+        out: list[dict[str, Any]] = []
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    out.append(obj)
+            except json.JSONDecodeError:
+                continue
+        return out
+
+    def set_cookie(self, name: str, value: str, domain: str, *,
+                   path: str = "/", secure: bool = False,
+                   http_only: bool = False) -> str:
+        """Add or replace a single cookie in Obscura's cookie jar."""
+        return self._call_text("browser_set_cookie", {
+            "name": name,
+            "value": value,
+            "domain": domain,
+            "path": path,
+            "secure": bool(secure),
+            "http_only": bool(http_only),
+        })
+
+    def clear_cookies(self) -> str:
+        """Wipe every cookie from Obscura's cookie jar."""
+        return self._call_text("browser_clear_cookies", {})
 
     def close(self) -> None:
         """Close the current browser page on the server (best effort).

@@ -347,23 +347,58 @@ def _self_test() -> int:
 # ── commands ───────────────────────────────────────────────────────────────
 
 
+def _obscura_url(args: argparse.Namespace) -> str:
+    from awbrowse.obscura import DEFAULT_OBSCURA_URL
+    return (
+        getattr(args, "obscura_url", None)
+        or os.environ.get("AWBROWSE_OBSCURA_URL")
+        or DEFAULT_OBSCURA_URL
+    )
+
+
 def _client(args: argparse.Namespace) -> BrowseClient:
     url = args.url or os.environ.get("AWBROWSE_URL")
     if not url:
-        print("no service URL: pass --url or set AWBROWSE_URL", file=sys.stderr)
+        print(
+            "no browser backend reachable: start obscura-mcp.service "
+            "(127.0.0.1:3000), pass --url, or set AWBROWSE_URL",
+            file=sys.stderr,
+        )
         raise SystemExit(2)
     return BrowseClient(url, args.token or os.environ.get("AWBROWSE_TOKEN"))
+
+
+def _resolve_engine(args: argparse.Namespace) -> str:
+    """Select the effective backend engine ('obscura' or 'service').
+
+    Precedence:
+      1. Explicit ``--engine obscura|service``
+      2. ``AWBROWSE_ENGINE`` environment variable (``obscura`` or ``service``)
+      3. Explicit ``--url`` or ``AWBROWSE_URL`` -> ``service`` (preserves fleet callers)
+      4. Local loopback Obscura MCP reachable -> ``obscura`` (awnix default)
+      5. Fallback -> ``service`` (prints explicit config error if unset)
+    """
+    requested = getattr(args, "engine", "auto") or "auto"
+    if requested in ("obscura", "service"):
+        return requested
+    env_engine = (os.environ.get("AWBROWSE_ENGINE") or "").strip().lower()
+    if env_engine in ("obscura", "service"):
+        return env_engine
+    if getattr(args, "url", None) or os.environ.get("AWBROWSE_URL"):
+        return "service"
+    from awbrowse.obscura import is_obscura_reachable
+    if is_obscura_reachable(_obscura_url(args)):
+        return "obscura"
+    return "service"
 
 
 def _backend(args: argparse.Namespace):
     """The thing `get`/`shot` drive. Both engines expose the same
     `browse(url, *, wait_ms, text, screenshot)`, so the command code below is
-    engine-agnostic. The default is `service` — today's behaviour, unchanged."""
-    if getattr(args, "engine", "service") == "obscura":
-        # Local import: the service path must not pay for the backend, and the
-        # backend is stdlib-only so this cannot fail for a missing dependency.
-        from awbrowse.obscura import DEFAULT_OBSCURA_URL, ObscuraBackend
-        return ObscuraBackend(args.obscura_url or DEFAULT_OBSCURA_URL)
+    engine-agnostic. Defaults to local Obscura when reachable (`--engine auto`)."""
+    if _resolve_engine(args) == "obscura":
+        from awbrowse.obscura import ObscuraBackend
+        return ObscuraBackend(_obscura_url(args))
     return _client(args)
 
 
@@ -393,12 +428,12 @@ def main(argv: list[str] | None = None) -> int:
     # ticket specifies. Defining them only on the top-level parser would force
     # them before the verb and reject that invocation.
     engine = argparse.ArgumentParser(add_help=False)
-    engine.add_argument("--engine", choices=("service", "obscura"), default="service",
-                        help="service (default: an AitherBrowser-shaped HTTP service) "
-                             "or obscura (a local Obscura MCP-over-HTTP browser)")
+    engine.add_argument("--engine", choices=("auto", "obscura", "service"), default="auto",
+                        help="auto (default: local Obscura if reachable, or AWBROWSE_URL), "
+                             "obscura (local Obscura MCP), or service (AitherBrowser HTTP)")
     engine.add_argument("--obscura-url",
-                        help="Obscura MCP origin for --engine obscura "
-                             "(default http://127.0.0.1:3000)")
+                        help="Obscura MCP origin (or AWBROWSE_OBSCURA_URL; "
+                             "default http://127.0.0.1:3000)")
 
     sub = ap.add_subparsers(dest="cmd")
 
@@ -406,6 +441,8 @@ def main(argv: list[str] | None = None) -> int:
                        help="render a page and print its text")
     g.add_argument("target")
     g.add_argument("--wait", type=int, default=2000, help="ms to settle")
+    g.add_argument("--markdown", action="store_true",
+                   help="print Markdown (Obscura backend)")
 
     s = sub.add_parser("shot", parents=[engine],
                        help="render a page and save a screenshot")
@@ -415,6 +452,33 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("-o", "--out", help="output file (default: screenshot.<sniffed ext>)")
     s.add_argument("--wait", type=int, default=2000)
 
+    st = sub.add_parser("state",
+                        help="import/export/clear Obscura session state (Chromium/Playwright compatible)")
+    st_sub = st.add_subparsers(dest="state_cmd")
+    st_exp = st_sub.add_parser("export", help="export Obscura storage_state JSON")
+    st_exp.add_argument("--obscura-url", help="Obscura MCP origin (default http://127.0.0.1:3000)")
+    st_exp.add_argument("-o", "--out", help="write JSON to file (mode 0600); omit for stdout")
+
+    st_imp = st_sub.add_parser("import", help="import Chromium/Playwright storage_state JSON into Obscura")
+    st_imp.add_argument("--obscura-url", help="Obscura MCP origin (default http://127.0.0.1:3000)")
+    st_imp.add_argument("--from-file", help="read storage_state JSON from a local file")
+    st_imp.add_argument("--stdin", action="store_true", help="read storage_state JSON from stdin")
+    st_imp.add_argument("--domain", help="only import cookies/origins matching this domain")
+    st_imp.add_argument("--delete-source", action="store_true",
+                        help="delete --from-file immediately after successful import")
+
+    st_clr = st_sub.add_parser("clear", help="wipe Obscura's cookie jar")
+    st_clr.add_argument("--obscura-url", help="Obscura MCP origin (default http://127.0.0.1:3000)")
+
+    cz = sub.add_parser("chuzz",
+                        help="inspect local Chuzz binary, JS engine, and control endpoint")
+    cz.add_argument("--control-dir", help="override CHUZZ_CONTROL_DIR")
+    cz.add_argument("--js-engine", choices=("boa", "ekojit", "auto"),
+                    help="JS engine mode (default: CHUZZ_JS_ENGINE or public boa)")
+    cz.add_argument("--probe", action="store_true",
+                    help="actively connect-probe the discovered control endpoint")
+    cz.add_argument("--json", action="store_true", help="emit JSON output")
+
     args = ap.parse_args(argv)
 
     if args.self_test:
@@ -423,9 +487,105 @@ def main(argv: list[str] | None = None) -> int:
         ap.print_help()
         return 2
 
+    if args.cmd == "chuzz":
+        import json as _json
+        from pathlib import Path
+
+        from awbrowse.chuzz import (
+            build_chuzz_cargo_args,
+            discover_chuzz_binary,
+            normalize_js_engine,
+            probe_control_endpoint,
+            resolve_control_endpoint,
+        )
+
+        try:
+            js_engine = normalize_js_engine(args.js_engine)
+            cdir = Path(args.control_dir) if args.control_dir else None
+            binary = discover_chuzz_binary()
+            endpoint = resolve_control_endpoint(control_dir=cdir)
+            payload: dict = {
+                "binary": str(binary) if binary is not None else None,
+                "js_engine": js_engine,
+                "cargo_args": build_chuzz_cargo_args(js_engine=js_engine),
+                "endpoint": endpoint.to_dict() if endpoint is not None else None,
+            }
+            if args.probe and endpoint is not None:
+                ok, detail = probe_control_endpoint(endpoint)
+                payload["probe"] = {"reachable": ok, "detail": detail}
+            if args.json:
+                print(_json.dumps(payload, indent=2))
+            else:
+                print(f"binary:    {payload['binary'] or '(not found)'}")
+                print(f"js_engine: {js_engine}")
+                if endpoint is not None:
+                    print(f"control:   {endpoint.address} ({endpoint.transport})")
+                else:
+                    print("control:   (no active descriptor)")
+            return 0
+        except (BrowseError, ValueError) as exc:
+            print(f"awbrowse: {exc}", file=sys.stderr)
+            return 1
+
+    if args.cmd == "state":
+        import json as _json
+        from pathlib import Path
+        from awbrowse.obscura import ObscuraBackend
+
+        if not getattr(args, "state_cmd", None):
+            st.print_help()
+            return 2
+        backend = ObscuraBackend(_obscura_url(args))
+        try:
+            if args.state_cmd == "export":
+                data = backend.export_storage_state()
+                encoded = _json.dumps(data, indent=2) + "\n"
+                if args.out:
+                    out_path = Path(args.out)
+                    fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(encoded)
+                    print(
+                        f"exported {len(data.get('cookies', []))} cookie(s) and "
+                        f"{len(data.get('origins', []))} origin(s) -> {out_path} (mode 0600)"
+                    )
+                else:
+                    sys.stdout.write(encoded)
+                return 0
+            if args.state_cmd == "import":
+                if bool(args.from_file) == bool(args.stdin):
+                    print("state import requires exactly one of --from-file or --stdin",
+                          file=sys.stderr)
+                    return 2
+                if args.from_file:
+                    src = Path(args.from_file)
+                    raw_text = src.read_text(encoding="utf-8")
+                else:
+                    src = None
+                    raw_text = sys.stdin.read()
+                payload = _json.loads(raw_text)
+                res = backend.set_storage_state(payload, domain_filter=args.domain)
+                if args.delete_source and src is not None:
+                    src.unlink(missing_ok=True)
+                print(
+                    f"imported {res['cookies_imported']} cookie(s) and "
+                    f"{res['origins_imported']} origin(s) into obscura: {res['message']}"
+                )
+                return 0
+            if args.state_cmd == "clear":
+                print(backend.clear_cookies())
+                return 0
+        except (BrowseError, ValueError, OSError, _json.JSONDecodeError) as exc:
+            print(f"awbrowse state: {exc}", file=sys.stderr)
+            return 1
+        return 2
+
     try:
         c = _backend(args)
         if args.cmd == "get":
+            if getattr(args, "markdown", False) and hasattr(c, "markdown"):
+                print(c.markdown(args.target))
+                return 0
             page = c.browse(args.target, wait_ms=args.wait)
             print(page.text)
             return 0

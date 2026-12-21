@@ -17,7 +17,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 from awbrowse.client import BrowseError, Observation, Page
-from awbrowse.obscura import DEFAULT_OBSCURA_URL, ObscuraBackend
+from awbrowse.obscura import (
+    DEFAULT_OBSCURA_URL,
+    ObscuraBackend,
+    is_obscura_reachable,
+    normalize_storage_state,
+)
 
 # ── pure parsing (no socket) ─────────────────────────────────────────────────
 
@@ -129,6 +134,8 @@ _PNG_B64 = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
 
 
 def _handler():
+    state_box = {"cookies": [], "origins": []}
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_a):
             return
@@ -165,6 +172,41 @@ def _handler():
                     self._send({"jsonrpc": "2.0", "id": rid, "result": {
                         "content": [{"type": "text", "text": "Error: nav failed"}],
                         "isError": True}})
+                    return
+                if name == "browser_set_storage_state":
+                    st = args.get("state") or {}
+                    # Enforce Obscura 0.2.9's 2-tuple origin storage requirement.
+                    for origin in st.get("origins") or []:
+                        for bucket in ("localStorage", "sessionStorage"):
+                            for pair in origin.get(bucket) or []:
+                                if not (isinstance(pair, list) and len(pair) == 2):
+                                    self._send({"jsonrpc": "2.0", "id": rid, "result": {
+                                        "content": [{"type": "text", "text": "Error: expected tuple of size 2"}],
+                                        "isError": True}})
+                                    return
+                    state_box["cookies"] = list(st.get("cookies") or [])
+                    state_box["origins"] = list(st.get("origins") or [])
+                    self._send({"jsonrpc": "2.0", "id": rid, "result": {"content": [{
+                        "type": "text",
+                        "text": f"Restored {len(state_box['origins'])} origins; processed {len(state_box['cookies'])} cookie entries.",
+                    }]}})
+                    return
+                if name == "browser_storage_state":
+                    self._send({"jsonrpc": "2.0", "id": rid, "result": {
+                        "content": [{"type": "text", "text": json.dumps(state_box)}]}})
+                    return
+                if name == "browser_get_cookies":
+                    if not state_box["cookies"]:
+                        txt = "No cookies."
+                    else:
+                        txt = "\n".join(json.dumps(c) for c in state_box["cookies"])
+                    self._send({"jsonrpc": "2.0", "id": rid, "result": {
+                        "content": [{"type": "text", "text": txt}]}})
+                    return
+                if name == "browser_clear_cookies":
+                    state_box["cookies"] = []
+                    self._send({"jsonrpc": "2.0", "id": rid, "result": {
+                        "content": [{"type": "text", "text": "Cleared all cookies."}]}})
                     return
                 text = {
                     "browser_navigate": 'Navigated to https://example.com/ — "Example Domain"',
@@ -256,3 +298,90 @@ def test_transport_down_raises_browse_error():
     down = ObscuraBackend("http://127.0.0.1:1", timeout=2.0)
     with pytest.raises(BrowseError):
         down.browse("https://example.com")
+
+
+# ── Chromium/Playwright -> Obscura storage_state import/export ───────────────
+
+def test_normalize_storage_state_translates_chromium_and_playwright_shapes():
+    chromium_export = {
+        "state": {
+            "cookies": [
+                {
+                    "name": "sid",
+                    "value": "tok1",
+                    "domain": ".example.com",
+                    "path": "/",
+                    "secure": True,
+                    "httpOnly": True,
+                    "sameSite": "no_restriction",
+                    "expirationDate": 1893456000.7,
+                },
+                {
+                    "name": "evil",
+                    "value": "tok2",
+                    "domain": "notexample.com",
+                    "path": "/",
+                },
+            ],
+            "origins": [
+                {
+                    "origin": "https://app.example.com",
+                    "localStorage": [{"name": "theme", "value": "dark"}],
+                    "sessionStorage": {"tab": "1"},
+                },
+                {
+                    "origin": "https://notexample.com",
+                    "localStorage": [{"name": "x", "value": "y"}],
+                },
+            ],
+        }
+    }
+    norm = normalize_storage_state(chromium_export, domain_filter="example.com")
+    assert len(norm["cookies"]) == 1
+    c = norm["cookies"][0]
+    assert c["http_only"] is True
+    assert c["same_site"] == "None"
+    assert c["expires"] == 1893456000
+    assert norm["origins"] == [{
+        "origin": "https://app.example.com",
+        "localStorage": [["theme", "dark"]],
+        "sessionStorage": [["tab", "1"]],
+    }]
+
+
+def test_storage_state_roundtrip_and_cli_import_export(obscura, tmp_path, monkeypatch):
+    from awbrowse.cli import _resolve_engine, main
+    import argparse
+
+    assert is_obscura_reachable(obscura.base_url) is True
+    assert is_obscura_reachable("http://127.0.0.1:1") is False
+
+    # Auto-default picks obscura when reachable and no AWBROWSE_URL is set.
+    monkeypatch.delenv("AWBROWSE_URL", raising=False)
+    monkeypatch.delenv("AWBROWSE_ENGINE", raising=False)
+    ns = argparse.Namespace(engine="auto", url=None, obscura_url=obscura.base_url)
+    assert _resolve_engine(ns) == "obscura"
+    monkeypatch.setenv("AWBROWSE_URL", "http://127.0.0.1:8132")
+    assert _resolve_engine(ns) == "service"
+    monkeypatch.setenv("AWBROWSE_ENGINE", "obscura")
+    assert _resolve_engine(ns) == "obscura"
+
+    # CLI import (with --delete-source) + export (mode 0600) + clear.
+    src = tmp_path / "chromium-export.json"
+    src.write_text(json.dumps({
+        "cookies": [{"name": "sid", "value": "abc", "domain": "example.com", "httpOnly": True}],
+        "origins": [{"origin": "https://example.com", "localStorage": [{"name": "k", "value": "v"}]}],
+    }), encoding="utf-8")
+    assert main(["state", "import", "--obscura-url", obscura.base_url,
+                 "--from-file", str(src), "--delete-source"]) == 0
+    assert not src.exists()
+
+    out = tmp_path / "exported.json"
+    assert main(["state", "export", "--obscura-url", obscura.base_url, "-o", str(out)]) == 0
+    assert (out.stat().st_mode & 0o777) == 0o600
+    exported = json.loads(out.read_text(encoding="utf-8"))
+    assert exported["cookies"][0]["name"] == "sid"
+    assert exported["origins"][0]["localStorage"] == [["k", "v"]]
+    assert len(obscura.get_cookies()) == 1
+    assert main(["state", "clear", "--obscura-url", obscura.base_url]) == 0
+    assert obscura.get_cookies() == []
